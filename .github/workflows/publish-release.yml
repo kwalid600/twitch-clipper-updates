@@ -1,0 +1,56 @@
+name: Publish update release
+
+# PUBLISH_UPDATE.ps1 pushes the signed update files to branch upload/v<version>.
+# This joins split files, checks every SHA-256, creates the GitHub Release and deletes the branch.
+# Installed apps read releases/latest/download/latest.json, so only non-prerelease releases reach customers.
+on:
+  push:
+    branches: ['upload/**']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: false
+      - name: Join parts and verify
+        run: |
+          set -euo pipefail
+          for first in *.part00; do
+            [ -e "$first" ] || continue
+            name="${first%.part00}"
+            cat "$name".part* > "$name"
+            rm "$name".part*
+          done
+          sha256sum -c SHA256SUMS.txt
+          version=$(jq -r .version RELEASE.json)
+          [ "$version" = "$(jq -r .version latest.json)" ] || { echo "version mismatch"; exit 1; }
+          [ "upload/v$version" = "${GITHUB_REF_NAME}" ] || { echo "branch does not match version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "PRERELEASE=$(jq -r .prerelease RELEASE.json)" >> "$GITHUB_ENV"
+          jq -r '.notes // ""' latest.json > notes.txt
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "Release v$VERSION already exists; refusing to overwrite."; exit 1
+          fi
+          assets=$(ls | grep -vE '^(RELEASE\.json|notes\.txt|README\.md)$')
+          flag="--latest"
+          [ "$PRERELEASE" = "true" ] && flag="--prerelease --latest=false"
+          gh release create "v$VERSION" $assets --title "Twitch Clipper Pro $VERSION" --notes-file notes.txt --target main $flag
+      - name: Delete upload branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${GITHUB_REF_NAME}" || true
