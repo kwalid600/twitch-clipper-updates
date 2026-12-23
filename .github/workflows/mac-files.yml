@@ -1,0 +1,66 @@
+name: Copy Mac files
+
+# Started by the release tool (PUBLISH_GH.ps1) while a release is still a draft. It takes the Mac files from the
+# private Mac build and puts them on the draft, so the owner's PC does not have to send them.
+# Each file must have the SHA-256 the PC asks for. The PC checks them again before it makes the release public.
+# Secret MAC_BUILD_KEY: a read-only key (Actions: read) for the Mac build repository only.
+run-name: Mac files for ${{ inputs.label }}
+on:
+  workflow_dispatch:
+    inputs:
+      label: { description: 'Draft release (v...)', required: true }
+      repo: { description: 'Mac build repository', required: true }
+      run: { description: 'Mac build run number', required: true }
+      files: { description: 'sha256=name,sha256=name', required: true }
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mac-files-${{ inputs.label }}
+  cancel-in-progress: true
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      LABEL: ${{ inputs.label }}
+      MAC_REPO: ${{ inputs.repo }}
+      RUN: ${{ inputs.run }}
+      FILES: ${{ inputs.files }}
+    steps:
+      - name: Check the request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$LABEL" =~ ^v[0-9][0-9A-Za-z.-]{0,60}$ ]] || { echo "::error::bad release name"; exit 1; }
+          [[ "$MAC_REPO" =~ ^[A-Za-z0-9-]+/twitch-clipper-mac-build$ ]] || { echo "::error::bad repository"; exit 1; }
+          [[ "$RUN" =~ ^[0-9]{1,20}$ ]] || { echo "::error::bad run number"; exit 1; }
+          [[ "$FILES" =~ ^[0-9a-f]{64}=TwitchClipperPro_[0-9A-Za-z._-]+(,[0-9a-f]{64}=TwitchClipperPro_[0-9A-Za-z._-]+)*$ ]] || { echo "::error::bad file list"; exit 1; }
+          # Only a draft: a release customers can already see is never changed.
+          [ "$(gh release view "$LABEL" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "true" ] || { echo "::error::$LABEL is not a draft"; exit 1; }
+      - name: Get the Mac build
+        env:
+          GH_TOKEN: ${{ secrets.MAC_BUILD_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$GH_TOKEN" ] || { echo "::error::MAC_BUILD_KEY is missing"; exit 1; }
+          gh run download "$RUN" -R "$MAC_REPO" -p 'tcp-macos-arm64-*' -D build || { echo "::error::could not read the Mac build (key expired?)"; exit 1; }
+      - name: Check and put on the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir out
+          find build -type f \( -name '*.dmg' -o -name '*.app.tar.gz' \) -print0 | xargs -0 -r sha256sum > found.txt
+          IFS=',' read -ra wanted <<< "$FILES"
+          for w in "${wanted[@]}"; do
+            sha="${w%%=*}"; name="${w#*=}"
+            path=$(awk -v s="$sha" '$1 == s { sub(/^[0-9a-f]+  /, ""); print; exit }' found.txt)
+            [ -n "$path" ] || { echo "::error::no file with the right checksum for $name"; exit 1; }
+            mv "$path" "out/$name"
+          done
+          gh release upload "$LABEL" out/* -R "$GITHUB_REPOSITORY" --clobber
+          echo "Done: ${#wanted[@]} files."
