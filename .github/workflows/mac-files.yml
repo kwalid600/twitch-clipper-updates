@@ -1,10 +1,10 @@
-name: Copy Mac files
+name: Copy release files
 
-# Started by the release tool (PUBLISH_GH.ps1) while a release is still a draft. It takes the Mac files from the
-# private Mac build and puts them on the draft, so the owner's PC does not have to send them.
+# Started by the release tool (PUBLISH_GH.ps1) while a release is still a draft. It takes the Mac and Windows
+# files from the private build and puts them on the draft, so the owner's PC does not have to send them.
 # Each file must have the SHA-256 the PC asks for. The PC checks them again before it makes the release public.
 # Secret MAC_BUILD_KEY: a read-only key (Actions: read) for the Mac build repository only.
-run-name: Mac files for ${{ inputs.label }}
+run-name: Files for ${{ inputs.label }}
 on:
   workflow_dispatch:
     inputs:
@@ -47,20 +47,22 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "$GH_TOKEN" ] || { echo "::error::MAC_BUILD_KEY is missing"; exit 1; }
-          gh run download "$RUN" -R "$MAC_REPO" -p 'tcp-macos-arm64-*' -D build || { echo "::error::could not read the Mac build (key expired?)"; exit 1; }
+          gh run download "$RUN" -R "$MAC_REPO" -p 'tcp-*' -D build || { echo "::error::could not read the Mac build (key expired?)"; exit 1; }
       - name: Check and put on the draft
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir out
-          find build -type f \( -name '*.dmg' -o -name '*.app.tar.gz' \) -print0 | xargs -0 -r sha256sum > found.txt
+          find build -type f \( -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.exe' \) -print0 | xargs -0 -r sha256sum > found.txt
           IFS=',' read -ra wanted <<< "$FILES"
           for w in "${wanted[@]}"; do
             sha="${w%%=*}"; name="${w#*=}"
             path=$(awk -v s="$sha" '$1 == s { sub(/^[0-9a-f]+  /, ""); print; exit }' found.txt)
-            [ -n "$path" ] || { echo "::error::no file with the right checksum for $name"; exit 1; }
+            # Not in this build (for example Windows made on the PC): the PC sends that one itself.
+            [ -n "$path" ] || { echo "::warning::no file with the right checksum for $name"; continue; }
             mv "$path" "out/$name"
           done
+          [ -n "$(ls out)" ] || { echo "::error::none of the files is in this build"; exit 1; }
           gh release upload "$LABEL" out/* -R "$GITHUB_REPOSITORY" --clobber
-          echo "Done: ${#wanted[@]} files."
+          echo "Done: $(ls out | wc -l) of ${#wanted[@]} files."
