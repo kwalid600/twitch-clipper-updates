@@ -1,9 +1,11 @@
 name: Copy release files
 
-# Started by the release tool (PUBLISH_GH.ps1) while a release is still a draft. It takes the Mac and Windows
-# files from the private build and puts them on the draft, so the owner's PC does not have to send them.
-# Each file must have the SHA-256 the PC asks for. The PC checks them again before it makes the release public.
-# Secret MAC_BUILD_KEY: a read-only key (Actions: read) for the Mac build repository only.
+# Started by the release tool: PUBLISH_GH.ps1 while a release is still a draft, or add_mac.ps1 for a Mac version
+# added later. It takes the files from the private build and puts them on the release, so the owner's PC does not
+# have to send them. Each file must have the SHA-256 the PC asks for. The PC checks them again afterwards.
+# A release customers can already see only gets Mac files it does not have yet: nothing on it is replaced.
+# Secrets: one read-only key (Actions: read) per Mac build repository, named MAC_BUILD_KEY_<ACCOUNT>
+# (capitals, other characters as _). MAC_BUILD_KEY is used when there is none by that name.
 run-name: Files for ${{ inputs.label }}
 on:
   workflow_dispatch:
@@ -12,6 +14,8 @@ on:
       repo: { description: 'Mac build repository', required: true }
       run: { description: 'Mac build run number', required: true }
       files: { description: 'sha256=name,sha256=name', required: true }
+      key: { description: 'Secret holding the key for that repository', required: false, default: 'MAC_BUILD_KEY' }
+      add: { description: 'Add missing Mac files to a published release', type: boolean, default: false }
 
 permissions:
   contents: write
@@ -29,6 +33,8 @@ jobs:
       MAC_REPO: ${{ inputs.repo }}
       RUN: ${{ inputs.run }}
       FILES: ${{ inputs.files }}
+      KEY: ${{ inputs.key }}
+      ADD: ${{ inputs.add }}
     steps:
       - name: Check the request
         env:
@@ -39,11 +45,22 @@ jobs:
           [[ "$MAC_REPO" =~ ^[A-Za-z0-9-]+/twitch-clipper-mac-build$ ]] || { echo "::error::bad repository"; exit 1; }
           [[ "$RUN" =~ ^[0-9]{1,20}$ ]] || { echo "::error::bad run number"; exit 1; }
           [[ "$FILES" =~ ^[0-9a-f]{64}=TwitchClipperPro_[0-9A-Za-z._-]+(,[0-9a-f]{64}=TwitchClipperPro_[0-9A-Za-z._-]+)*$ ]] || { echo "::error::bad file list"; exit 1; }
-          # Only a draft: a release customers can already see is never changed.
-          [ "$(gh release view "$LABEL" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "true" ] || { echo "::error::$LABEL is not a draft"; exit 1; }
+          [[ "$KEY" =~ ^MAC_BUILD_KEY(_[A-Z0-9_]{1,40})?$ ]] || { echo "::error::bad key name"; exit 1; }
+          draft=$(gh release view "$LABEL" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          if [ "$ADD" = "true" ]; then
+            # A published release: Mac files only.
+            [ "$draft" = "false" ] || { echo "::error::$LABEL is not published"; exit 1; }
+            IFS=',' read -ra wanted <<< "$FILES"
+            for w in "${wanted[@]}"; do
+              [[ "${w#*=}" =~ _macos-|_macOS- ]] || { echo "::error::only Mac files can be added"; exit 1; }
+            done
+          else
+            # Otherwise only a draft: a release customers can already see is never changed.
+            [ "$draft" = "true" ] || { echo "::error::$LABEL is not a draft"; exit 1; }
+          fi
       - name: Get the Mac build
         env:
-          GH_TOKEN: ${{ secrets.MAC_BUILD_KEY }}
+          GH_TOKEN: ${{ secrets[inputs.key] || secrets.MAC_BUILD_KEY }}
         run: |
           set -euo pipefail
           [ -n "$GH_TOKEN" ] || { echo "::error::MAC_BUILD_KEY is missing"; exit 1; }
@@ -64,5 +81,14 @@ jobs:
             mv "$path" "out/$name"
           done
           [ -n "$(ls out)" ] || { echo "::error::none of the files is in this build"; exit 1; }
-          gh release upload "$LABEL" out/* -R "$GITHUB_REPOSITORY" --clobber
-          echo "Done: $(ls out | wc -l) of ${#wanted[@]} files."
+          echo "Found: $(ls out | wc -l) of ${#wanted[@]} files."
+          if [ "$ADD" = "true" ]; then
+            have=$(gh release view "$LABEL" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            new=()
+            for f in out/*; do
+              if grep -qxF -- "$(basename "$f")" <<< "$have"; then echo "already there: $(basename "$f")"; else new+=("$f"); fi
+            done
+            [ "${#new[@]}" -eq 0 ] || gh release upload "$LABEL" "${new[@]}" -R "$GITHUB_REPOSITORY"
+          else
+            gh release upload "$LABEL" out/* -R "$GITHUB_REPOSITORY" --clobber
+          fi
